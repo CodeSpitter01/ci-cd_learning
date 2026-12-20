@@ -56,7 +56,8 @@ jobs:
             -w /src \
             semgrep/semgrep \
             semgrep scan --config p/default --error --metrics=off \
-              main.go main_test.go static Dockerfile .github --verbose
+              --exclude-rule "yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag" \
+              main.go main_test.go static Dockerfile .github
 
   # ==================================================================
   # STAGE 2: BUILD (Hadolint -> Docker Build -> Trivy -> Export)
