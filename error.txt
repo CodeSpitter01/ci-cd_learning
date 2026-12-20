@@ -1,1 +1,2 @@
 # fixed "sonar_host_url"
+# fixed "sonar_host_url" --> the local host path with the specific port !
