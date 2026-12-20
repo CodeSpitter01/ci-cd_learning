@@ -1,7 +1,6 @@
 # learning github actions , CI-CD things and deployment ... 
----
 
-Goal --> to add security check in the pipeline before deploying the golang app live on internet 
+## Goal --> to add security check in the pipeline before deploying the golang app live on internet 
 
 ci - [code , build , test]{stage 1-3} , cd - [deploy]{stage 4}
 ci secure checks --> 
