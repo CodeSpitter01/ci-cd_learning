@@ -56,7 +56,7 @@ jobs:
             -w /src \
             semgrep/semgrep \
             semgrep scan --config p/default --error --metrics=off \
-              main.go main_test.go static Dockerfile .github
+              main.go main_test.go static Dockerfile .github --verbose
 
   # ==================================================================
   # STAGE 2: BUILD (Hadolint -> Docker Build -> Trivy -> Export)
