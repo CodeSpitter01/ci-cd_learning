@@ -1,0 +1,6 @@
+.git
+.github
+coverage.out
+*_test.go
+sonar-project.properties
+.golangci.yml

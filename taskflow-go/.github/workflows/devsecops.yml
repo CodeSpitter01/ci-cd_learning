@@ -1,0 +1,263 @@
+name: Go DevSecOps CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ==================================================================
+  # STAGE 1: CODE (Secrets -> Dependencies -> Lint/Race -> SAST)
+  # ==================================================================
+  code:
+    name: 1. Code (Secrets, Deps, Lint, SAST)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full repository history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: "1.1 Creds check (Gitleaks)"
+        uses: gitleaks/gitleaks-action@v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: "1.2 Dependency & stdlib vulnerability scan (govulncheck)"
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
+      - name: "1.3a Vet & syntax check (go vet)"
+        run: go vet ./...
+
+      - name: "1.3b Lint & security check (golangci-lint + gosec)"
+        uses: golangci/golangci-lint-action@v9
+        with:
+          version: latest
+
+      - name: "1.3c Unit tests with race detector"
+        run: go test -race -v ./...
+
+      - name: "1.4 SAST scan (Semgrep)"
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/src" \
+            -w /src \
+            semgrep/semgrep \
+            semgrep scan --config p/default --error --metrics=off \
+              main.go main_test.go static Dockerfile .github
+
+  # ==================================================================
+  # STAGE 2: BUILD (Hadolint -> Docker Build -> Trivy -> Export)
+  # ==================================================================
+  build:
+    name: 2. Build (Hadolint, Docker, Trivy)
+    runs-on: ubuntu-latest
+    needs: [code]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: "2.1 Dockerfile lint (Hadolint)"
+        uses: hadolint/hadolint-action@v3.5.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: "2.2 Build Docker image"
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: taskflow-go:ci-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: "2.3 Trivy image scan (fail on CRITICAL/HIGH)"
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: taskflow-go:ci-test
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+
+      - name: Generate CycloneDX SBOM
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: taskflow-go:ci-test
+          format: cyclonedx
+          output: sbom-cyclonedx.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: taskflow-go-sbom
+          path: sbom-cyclonedx.json
+          retention-days: 7
+
+      - name: Export verified Docker image artifact
+        run: docker save -o "$RUNNER_TEMP/taskflow-go.tar" taskflow-go:ci-test
+
+      - name: Upload verified Docker image artifact
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ runner.temp }}/taskflow-go.tar
+          archive: false
+          retention-days: 1
+
+  # ==================================================================
+  # STAGE 3: TEST (Test Env -> Coverage -> SonarQube)
+  # ==================================================================
+  test:
+    name: 3. Test (Test Env, Coverage, SonarQube)
+    runs-on: self-hosted
+    needs: [build]
+    steps:
+      - name: Checkout code with full history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download verified Docker image artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: taskflow-go.tar
+          path: ${{ runner.temp }}
+
+      - name: "3.1 Start test environment & verify runtime security"
+        run: |
+          docker load --input "$RUNNER_TEMP/taskflow-go.tar"
+          rm -f "$RUNNER_TEMP/taskflow-go.tar"
+          docker rm -f taskflow-test || true
+          docker run -d --name taskflow-test -p 127.0.0.1:8081:8080 taskflow-go:ci-test
+
+          for i in $(seq 1 10); do
+            if curl --fail --silent http://127.0.0.1:8081/health | grep -q '"status":"ok"'; then
+              echo "Test environment healthy on attempt $i"
+              break
+            fi
+            if [ "$i" -eq 10 ]; then
+              docker logs taskflow-test
+              exit 1
+            fi
+            sleep 1
+          done
+
+          CONTAINER_USER=$(docker inspect --format '{{.Config.User}}' taskflow-test)
+          echo "Container User: $CONTAINER_USER"
+          test -n "$CONTAINER_USER" && test "$CONTAINER_USER" != "0" && test "$CONTAINER_USER" != "root" && test "$CONTAINER_USER" != "0:0"
+
+          HEADERS=$(curl -sS -D - -o /dev/null http://127.0.0.1:8081/)
+          echo "$HEADERS" | grep -iq "X-Frame-Options: DENY"
+          echo "$HEADERS" | grep -iq "X-Content-Type-Options: nosniff"
+          echo "$HEADERS" | grep -iq "Content-Security-Policy:.*script-src 'none'"
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: "3.2 Run Go tests & generate coverage.out"
+        run: go test -coverprofile=coverage.out ./...
+
+      - name: Clean up temporary test container
+        if: always()
+        run: docker rm -f taskflow-test || true
+
+      - name: "3.3 SonarQube scan & Quality Gate"
+        if: ${{ vars.SONAR_ENABLED == 'true' }}
+        uses: SonarSource/sonarqube-scan-action@v8
+        with:
+          args: -Dsonar.qualitygate.wait=true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+
+  # ==================================================================
+  # STAGE 4: DEPLOY & DAST (Live App on :8080 -> OWASP ZAP Baseline)
+  # ==================================================================
+  deploy:
+    name: 4. Deploy & OWASP ZAP DAST
+    runs-on: self-hosted
+    needs: [test]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    steps:
+      - name: Download verified Docker image artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: taskflow-go.tar
+          path: ${{ runner.temp }}
+
+      - name: "4.1 Deploy live TaskFlow Go app on EC2 (:8080)"
+        run: |
+          docker load --input "$RUNNER_TEMP/taskflow-go.tar"
+          rm -f "$RUNNER_TEMP/taskflow-go.tar"
+          docker rm -f taskflow-app || true
+          docker run -d --name taskflow-app --restart unless-stopped -p 8080:8080 taskflow-go:ci-test
+
+          for i in $(seq 1 10); do
+            if curl --fail --silent http://127.0.0.1:8080/health | grep -q '"status":"ok"'; then
+              echo "Live app healthy on http://127.0.0.1:8080 (attempt $i)"
+              break
+            fi
+            if [ "$i" -eq 10 ]; then
+              docker logs taskflow-app
+              exit 1
+            fi
+            sleep 1
+          done
+
+      - name: "4.2 Run OWASP ZAP DAST baseline scan"
+        run: |
+          ZAP_DIR="$RUNNER_TEMP/zap-out"
+          rm -rf "$ZAP_DIR" && mkdir -p "$ZAP_DIR" && chmod a+rwX "$ZAP_DIR"
+
+          set +e
+          docker run --rm --network host \
+            -e _JAVA_OPTIONS="-Xmx512m" \
+            -v "$ZAP_DIR:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py \
+              -t http://127.0.0.1:8080 \
+              -m 1 \
+              -r zap-report.html \
+              -w zap-report.md \
+              -J zap-report.json
+          ZAP_RC=$?
+          set -e
+
+          echo "OWASP ZAP exit code: $ZAP_RC"
+          if [ "$ZAP_RC" -ne 0 ] && [ "$ZAP_RC" -ne 2 ]; then
+            echo "OWASP ZAP reported FAIL-level findings or a scan error."
+            exit "$ZAP_RC"
+          fi
+
+      - name: Upload OWASP ZAP reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: owasp-zap-report
+          path: ${{ runner.temp }}/zap-out/
+          retention-days: 7
+
+      - name: Verify live app remains running
+        run: |
+          docker ps --filter "name=taskflow-app" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"

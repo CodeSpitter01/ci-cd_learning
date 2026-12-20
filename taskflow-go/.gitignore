@@ -1,0 +1,5 @@
+coverage.out
+taskflow-go
+sbom-cyclonedx.json
+*.tar
+.env
