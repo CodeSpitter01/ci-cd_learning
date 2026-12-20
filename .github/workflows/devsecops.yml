@@ -259,6 +259,56 @@ jobs:
           path: ${{ runner.temp }}/zap-out/
           retention-days: 7
 
-      - name: Verify live app remains running
+      - name: "4.3 Verify live app & print live URLs"
+        env:
+          APP_PORT: "8080"
+          SONAR_PORT: "9000"
         run: |
-          docker ps --filter "name=taskflow-app" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+            docker ps --filter "name=taskflow-app" --format "table {{.Names}}\t{{.Status}}\t{{.Ports}}"
+
+                # Detect EC2 public IPv4 (IMDSv2 first for Amazon Linux 2023, fallback to checkip)
+                TOKEN=$(curl -fsS --max-time 2 -X PUT "http://169.254.169.254/latest/api/token" \
+                  -H "X-aws-ec2-metadata-token-ttl-seconds: 60" || true)
+                PUBLIC_IP=""
+                if [ -n "$TOKEN" ]; then
+                  PUBLIC_IP=$(curl -fsS --max-time 2 \
+                    -H "X-aws-ec2-metadata-token: $TOKEN" \
+                    "http://169.254.169.254/latest/meta-data/public-ipv4" || true)
+                fi
+                if ! [[ "$PUBLIC_IP" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+                  PUBLIC_IP=$(curl -fsS --max-time 5 "https://checkip.amazonaws.com" | tr -d '[:space:]' || true)
+                fi
+                if ! [[ "$PUBLIC_IP" =~ ^[0-9]+(\.[0-9]+){3}$ ]]; then
+                  PUBLIC_IP="<EC2-PUBLIC-IP>"
+                fi
+
+                # Read the published host port from Docker (falls back to APP_PORT)
+                PUBLISHED_PORT=$(docker port taskflow-app 8080/tcp 2>/dev/null | head -n1 | awk -F: '{print $NF}' || true)
+                PORT="${PUBLISHED_PORT:-$APP_PORT}"
+
+                # Confirm the app is still answering locally before printing the live message
+                curl -fsS --max-time 5 "http://127.0.0.1:${PORT}/health" | grep -q '"status":"ok"'
+
+                APP_URL="http://${PUBLIC_IP}:${PORT}"
+                HEALTH_URL="${APP_URL}/health"
+                SONAR_URL="http://${PUBLIC_IP}:${SONAR_PORT}"
+
+                echo ""
+                echo "============================================================"
+                echo "  App is live! You can test it on port ${PORT}:"
+                echo "  Live App URL : ${APP_URL}"
+                echo "  Health Check : ${HEALTH_URL}"
+                echo "  SonarQube UI : ${SONAR_URL}"
+                echo "============================================================"
+
+                {
+                  echo "## Live Deployment URLs"
+                  echo ""
+                  echo "The app is live and you can test it on **port \`${PORT}\`**."
+                  echo ""
+                  echo "| Service | URL | Port |"
+                  echo "| :--- | :--- | :--- |"
+                  echo "| **TaskFlow Go App** | ${APP_URL} | \`${PORT}\` |"
+                  echo "| **Health Check** | ${HEALTH_URL} | \`${PORT}\` |"
+                  echo "| **SonarQube UI** | ${SONAR_URL} | \`${SONAR_PORT}\` |"
+                } >> "$GITHUB_STEP_SUMMARY"
