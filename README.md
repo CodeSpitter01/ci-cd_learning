@@ -12,6 +12,7 @@ stage 1:
 
 stage 2: 
   - Hadolint
+  - SBOM { CycloneDX }
   - Trivy { CRITICAL/HIGH container CVEs }
 
 stage 3:
